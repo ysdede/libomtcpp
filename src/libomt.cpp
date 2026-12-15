@@ -213,6 +213,8 @@ int omt_send(omt_send_t* instance, OMTMediaFrame* frame) {
     mf.flags = frame->Flags;
     mf.colorSpace = frame->ColorSpace;
     mf.timestamp = frame->Timestamp;
+    mf.metadata = static_cast<const char*>(frame->FrameMetadata);
+    mf.metadataLength = frame->FrameMetadataLength;
     
     return sender->send(mf);
     } catch (...) { return 0; }

@@ -151,9 +151,14 @@ public:
     bool isPreviewMode() const { return previewMode_.load(); }
     
     // Send methods
+    // metadataData/metadataLen are the record's trailing per-frame metadata
+    // (FrameHeader.metadataLength bytes, including the terminating NUL). They are
+    // appended AFTER the payload so the metadata is the last bytes of the frame; a
+    // zero length copies nothing and leaves the record byte-identical.
     int sendAsync(const void* headerData, size_t headerLen,
                   const void* extHeaderData, size_t extHeaderLen,
-                  const void* payloadData, size_t payloadLen);
+                  const void* payloadData, size_t payloadLen,
+                  const void* metadataData = nullptr, size_t metadataLen = 0);
     
     bool sendMetadataSync(const char* xml);
 

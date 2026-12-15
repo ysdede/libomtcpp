@@ -86,6 +86,13 @@ omt_send_destroy(sender);
 
 Supported sender inputs are BGRA, BGRX, UYVY, YUY2 and NV12.
 
+Video frames may also carry per-frame metadata: set `OMTMediaFrame.FrameMetadata`
+to NUL-terminated UTF-8 XML and `FrameMetadataLength` to its byte length including
+the NUL (at most 65535 bytes). It is sent as the tail of every video record, for
+full and preview subscribers alike, and the receiver exposes it unchanged as
+`FrameMetadata`/`FrameMetadataLength`. Metadata that is not NUL-terminated, or
+longer than 65535 bytes, fails the send.
+
 ## mDNS Discovery
 
 Service discovery is delegated to the host application. The library exposes discovery callbacks but does not include an internal mDNS implementation.

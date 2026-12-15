@@ -657,6 +657,19 @@ int Sender::encodeFrameLocked(const MediaFrame& frame, std::vector<uint8_t>& out
 }
 
 int Sender::send(const MediaFrame& frame) {
+    // Per-frame metadata is validated before anything else (same rules as
+    // sendAudio): it must be NUL-terminated UTF-8 XML whose length INCLUDING the
+    // NUL fits FrameHeader.metadataLength, so a bad tail is rejected here instead of
+    // corrupting the record framing on the wire.
+    if (frame.metadataLength < 0 || frame.metadataLength > 65535) {
+        LOGE("send: rejected metadata length %d (max 65535)", frame.metadataLength);
+        return 0;
+    }
+    if (frame.metadataLength && (!frame.metadata || frame.metadata[frame.metadataLength-1] != '\0')) {
+        LOGE("send: rejected metadata (null pointer or missing terminating NUL)");
+        return 0;
+    }
+
     // Retire disconnected channels and count subscribers in one lock pass.
     const auto subscriberCounts = cleanupAndCountSubscribers();
     if (subscriberCounts.total == 0) return 1;  // No clients, but not an error
@@ -735,10 +748,14 @@ int Sender::send(const MediaFrame& frame) {
             const int clientLength = preview ? previewLength : encodedLen;
             if (clientLength <= 0) continue;
             if (preview) clientVideo.flags |= VideoFlags::Preview;
-            clientHeader.dataLength = VideoExtHeader::SIZE + clientLength;
+            // The metadata tail is identical for full and preview subscribers and is
+            // sent as the record's last bytes, after the (possibly truncated) payload.
+            clientHeader.metadataLength = static_cast<uint16_t>(frame.metadataLength);
+            clientHeader.dataLength = VideoExtHeader::SIZE + clientLength + frame.metadataLength;
             int sent = ch->sendAsync(&clientHeader, sizeof(clientHeader),
                                      &clientVideo, sizeof(clientVideo),
-                                     payload.data(), clientLength);
+                                     payload.data(), clientLength,
+                                     frame.metadata, static_cast<size_t>(frame.metadataLength));
             if (sent > 0) {
                 totalSent += sent;
             }
