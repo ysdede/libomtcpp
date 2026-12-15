@@ -66,6 +66,12 @@ struct MediaFrame {
     int flags;
     int colorSpace;
     int64_t timestamp;
+    // Optional per-frame metadata: NUL-terminated UTF-8 XML carried in the tail of
+    // the video record. metadataLength counts the bytes INCLUDING the terminating
+    // NUL — it is the wire FrameHeader.metadataLength, limited to 65535. Zero sends
+    // no tail at all (the record bytes are then identical to a metadata-less build).
+    const char* metadata = nullptr;
+    int metadataLength = 0;
 };
 
 struct AudioFrame {

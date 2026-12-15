@@ -677,7 +677,8 @@ bool Channel::sendMetadataSync(const char* xml) {
 
 int Channel::sendAsync(const void* headerData, size_t headerLen,
                        const void* extHeaderData, size_t extHeaderLen,
-                       const void* payloadData, size_t payloadLen) {
+                       const void* payloadData, size_t payloadLen,
+                       const void* metadataData, size_t metadataLen) {
     // Every frame handed to the channel is counted at the door, BEFORE any early
     // return, and reaches exactly one terminal counter later (sent / dropped / torn,
     // or still queued — see the ChannelStats reconciliation). Without this the
@@ -692,7 +693,7 @@ int Channel::sendAsync(const void* headerData, size_t headerLen,
         return 0;
     }
     
-    size_t totalLen = headerLen + extHeaderLen + payloadLen;
+    size_t totalLen = headerLen + extHeaderLen + payloadLen + metadataLen;
     
     if (totalLen > static_cast<size_t>(Constants::VIDEO_MAX_SIZE)) {
         countDropped(isAudioRecord(headerData, headerLen));
@@ -754,6 +755,11 @@ int Channel::sendAsync(const void* headerData, size_t headerLen,
     memcpy(buf->data.data() + offset, extHeaderData, extHeaderLen);
     offset += extHeaderLen;
     memcpy(buf->data.data() + offset, payloadData, payloadLen);
+    offset += payloadLen;
+    // The per-frame metadata is the TAIL of the record: after the payload, so the
+    // peer can split it off by FrameHeader.metadataLength. Guarded because a frame
+    // without metadata passes no pointer at all, and memcpy takes no null source.
+    if (metadataLen) memcpy(buf->data.data() + offset, metadataData, metadataLen);
     buf->length = totalLen;
     
     {

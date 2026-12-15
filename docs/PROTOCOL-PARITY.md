@@ -42,7 +42,7 @@ their existence does not establish library parity.
 | Interlace | Explicitly rejects unsupported interlaced heights rather than advertising progressive payload as interlaced | Cross-implementation field order/cadence at 480/576/1080 |
 | Color matrix | 0/601/709 accepted, matching official public enum; no BT.2020 matrix support | Internal BT2020 constant/comment is not implemented support; gamma/gamut metadata is not supplied by this field |
 | Timestamps | Caller timestamp copied unchanged | Official `Timestamp=-1` clock/pacing convenience is absent; Nodos generates its own timestamps |
-| Per-frame metadata | Audio send/receive and video receive preserve the NUL-terminated payload tail | Video sender still ignores FrameMetadata |
+| Per-frame metadata | Audio send/receive, video receive and video send preserve the NUL-terminated payload tail: `Sender::send` appends `MediaFrame::metadata` (NUL included) after the payload for every full and preview subscriber, rejects a tail that is not NUL-terminated or exceeds 65535 bytes, and `omt_send` maps `FrameMetadata`/`FrameMetadataLength`; `tests/test_video_metadata.cpp` reads the wire bytes and round-trips them through the receiver | Cross-implementation fixture: an official libomtnet sender and receiver exchanging a metadata-bearing video record |
 | Audio | FPA1 send/receive implemented: planar float32, 1–32 channels, silent-plane elision; independent golden bytes and official bidirectional tests | Native audio-device output and application A/V playout synchronization are outside transport scope |
 | Audio header declaration | Correct 24-byte FPA1 layout and audio type 4; golden byte/offset checks | Big-endian hosts remain untested |
 | Video subscription | Video withheld until canonical Video subscribe | Existing native subscription gate tests |
@@ -77,7 +77,7 @@ Declared symbols alone must not be advertised as supported functionality.
 | Functions | Status |
 | --- | --- |
 | `omt_send_create`, `omt_send_destroy`, `omt_send_getport` | Implemented; auto allocation tested. Creation does not automatically advertise DNS |
-| `omt_send` | Video subset and FPA1 audio; audio attached metadata supported; standalone Metadata still rejected |
+| `omt_send` | Video subset and FPA1 audio; audio- and video-attached metadata supported; standalone Metadata still rejected |
 | `omt_send_connections` | Stored channel count; disconnected entries await cleanup, not an exact instantaneous subscriber count |
 | `omt_send_set_info_str` | Custom helper works with escaping/version limitations above |
 | `omt_send_setsenderinformation` | Stub |
@@ -122,7 +122,8 @@ transport/protocol workarounds to generated vendor trees.
 - [ ] Alpha/flag semantics and honest unsupported-capability errors.
 - [x] Correct FPA1 audio wire declaration and golden-byte test.
 - [x] VMX preview and compressed receive.
-- [ ] Compressed send passthrough and video sender per-frame metadata.
+- [x] Video sender per-frame metadata (`Sender::send`, `omt_send`, full and preview subscribers).
+- [ ] Compressed send passthrough.
 - [ ] C API initialization/error/timeout/ABI tests; no silent success for stubs.
 - [ ] DNS host-adapter contract and portable backend ownership, actual addresses,
   settings and IPv6. Test duplicate names and endpoint reuse separately.
