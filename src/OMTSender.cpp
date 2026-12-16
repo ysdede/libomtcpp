@@ -527,7 +527,7 @@ bool Sender::validateFrame(const MediaFrame& frame) {
     if (frame.width < 16 || frame.width > 7680) return false;
     if (frame.height < 16 || frame.height > 4320) return false;
     if ((frame.width & 1) != 0) return false;                 // VMX needs even width
-    if (frame.stride <= 0) return false;
+    if (frame.codec != Codec::VMX1 && frame.stride <= 0) return false;
     if (frame.frameRateD <= 0) return false;                   // P0 #9 (Codex final): positive denominator too (send() divides by it; a negative value is invalid)
     if (frame.frameRateN <= 0) return false;                   // P0 #16: positive rate
     if (frame.dataLength < 0) return false;
@@ -539,7 +539,18 @@ bool Sender::validateFrame(const MediaFrame& frame) {
     const uint64_t s = static_cast<uint64_t>(frame.stride);
     const uint64_t w = static_cast<uint64_t>(frame.width);
     uint64_t need = 0;
-    if (frame.codec == Codec::BGRA || frame.codec == Codec::BGRX) {
+    if (frame.codec == Codec::VMX1) {
+        // Pre-encoded VMX1 bitstream passthrough: dataLength is the encoded
+        // byte count, and stride optionally carries previewLength (0 = full).
+        if (frame.dataLength <= 0 || frame.stride < 0 || frame.stride > frame.dataLength) return false;
+        const uint64_t maxPlausible = w * h * 4u + 4096u;
+        if (static_cast<uint64_t>(frame.dataLength) > maxPlausible) return false;
+        if ((frame.flags & VideoFlags::Interlaced) != 0 &&
+            !(frame.height == 480 || frame.height == 576 || frame.height == 1080)) {
+            return false;
+        }
+        need = static_cast<uint64_t>(frame.dataLength);
+    } else if (frame.codec == Codec::BGRA || frame.codec == Codec::BGRX) {
         const uint64_t rowBytes = w * 4u;
         if (s < rowBytes) return false;
         need = (h - 1) * s + rowBytes;
@@ -691,15 +702,28 @@ int Sender::send(const MediaFrame& frame) {
     // quality callback (destroyEncoder) or second producer cannot mix
     // dimensions/headers/payload. Congestion/quality decisions run AFTER.
     thread_local std::vector<uint8_t> payload;   // reused scratch; see sendAsync note
+    const uint8_t* payloadPtr = nullptr;
     int encodedLen = 0;
     int previewLength = 0;
-    {
+    if (frame.codec == Codec::VMX1) {
+        payloadPtr = static_cast<const uint8_t*>(frame.data);
+        encodedLen = frame.dataLength;
+        previewLength = (frame.stride > 0 && frame.stride <= frame.dataLength)
+                            ? frame.stride
+                            : frame.dataLength;
+        if (currentWidth_ != frame.width || currentHeight_ != frame.height) {
+            std::lock_guard<std::mutex> lock(encoderMutex_);
+            currentWidth_ = frame.width;
+            currentHeight_ = frame.height;
+        }
+    } else {
         std::lock_guard<std::mutex> lock(encoderMutex_);
         if (!ensureEncoderLocked(frame.width, frame.height, frame.colorSpace))
             return 0;
         encodedLen = encodeFrameLocked(frame, payload, previewLength);
+        payloadPtr = payload.data();
     }
-    if (encodedLen <= 0) return 0;
+    if (encodedLen <= 0 || !payloadPtr) return 0;
     
     totalEncodedBytes_ += encodedLen;
     int count = frameCount_++;
@@ -754,7 +778,7 @@ int Sender::send(const MediaFrame& frame) {
             clientHeader.dataLength = VideoExtHeader::SIZE + clientLength + frame.metadataLength;
             int sent = ch->sendAsync(&clientHeader, sizeof(clientHeader),
                                      &clientVideo, sizeof(clientVideo),
-                                     payload.data(), clientLength,
+                                     payloadPtr, clientLength,
                                      frame.metadata, static_cast<size_t>(frame.metadataLength));
             if (sent > 0) {
                 totalSent += sent;
