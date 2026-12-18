@@ -6,10 +6,6 @@
 #include <cstring>
 #include <vector>
 
-#if defined(_MSC_VER)
-#include <intrin.h>
-#endif
-
 namespace omt {
 static_assert(sizeof(AudioExtHeader)==24, "FPA1 wire header is 24 bytes");
 static_assert(offsetof(AudioExtHeader,samplesPerChannel)==8 &&
@@ -58,11 +54,12 @@ inline bool decodeAudio(const AudioExtHeader& header, const uint8_t* data, size_
     if(header.activeChannels & ~allowed)return false;
 #if defined(__GNUG__) || defined(__clang__)
     const unsigned count = static_cast<unsigned>(__builtin_popcount(header.activeChannels));
-#elif defined(_MSC_VER)
-    const unsigned count = static_cast<unsigned>(__popcnt(header.activeChannels));
 #else
-    unsigned count=0;uint32_t bits=header.activeChannels;
-    while(bits){count+=bits&1;bits>>=1;}
+    // MSVC's __popcnt exists only on x86 and x64 and needs a POPCNT CPU, so MSVC (ARM64 included) counts the bits portably.
+    uint32_t bits=header.activeChannels;
+    bits=bits-((bits>>1)&0x55555555u);
+    bits=(bits&0x33333333u)+((bits>>2)&0x33333333u);
+    const unsigned count=static_cast<unsigned>((((bits+(bits>>4))&0x0F0F0F0Fu)*0x01010101u)>>24);
 #endif
     const size_t plane=static_cast<size_t>(header.samplesPerChannel)*4;
     if(length!=count*plane || (length && !data))return false;
