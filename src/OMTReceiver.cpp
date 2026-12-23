@@ -399,7 +399,9 @@ bool Receiver::Impl::decode(Packet& p,int index,Output& out,int currentFlags) {
             decoderW=header.width;decoderH=header.height;decoderColor=header.colorSpace;
         }
         if(VMX_LoadFrom(decoder,bits,static_cast<int>(payload))!=VMX_ERR_OK)return false;
-        if(preview){f.Width=(header.width/8)&~1;f.Height=header.height/8;if(interlaced)f.Height&=~1;}
+        // Match libvmx's preview geometry: width/8 rounded UP to even, height/8 made even
+        // when interlaced. A smaller stride makes every VMX_DecodePreview* call fail.
+        if(preview){f.Width=((header.width>>3)+1)&~1;f.Height=header.height>>3;if(interlaced)f.Height&=~1;}
         if(f.Width<=0 || f.Height<=0)return false;
         const bool bgra=format==OMTPreferredVideoFormat_BGRA || (format==OMTPreferredVideoFormat_UYVYorBGRA && alpha);
         const bool p216=!preview && (format==OMTPreferredVideoFormat_P216 ||
