@@ -56,6 +56,8 @@ VMX_API int VMX_SaveTo(VMX_INSTANCE* instance, BYTE* dst, int maxLen) {
 }
 
 VMX_API int VMX_GetEncodedPreviewLength(VMX_INSTANCE*) { return 0; }
+VMX_API void VMX_SetQuality(VMX_INSTANCE*, int) {}
+VMX_API int VMX_GetQuality(VMX_INSTANCE*) { return 0; }
 
 VMX_API VMX_ERR VMX_LoadFrom(VMX_INSTANCE*, BYTE*, int) { return VMX_ERR_INVALID_INSTANCE; }
 VMX_API VMX_ERR VMX_DecodeBGRA(VMX_INSTANCE*, BYTE*, int) { return VMX_ERR_INVALID_INSTANCE; }

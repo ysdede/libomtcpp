@@ -140,19 +140,6 @@ public:
     // harness (same-class access to the private static). No side effects.
     static bool validateFrameForTest(const MediaFrame& frame) { return validateFrame(frame); }
 
-    // P0 #8 (Codex round-5/6): the FULL congestion decision — threshold + quality
-    // gate + downgrade map — exposed for the native harness to DIRECTLY observe
-    // congestion-adjustment execution (deterministic, not reliant on flaky network
-    // backpressure). checkCongestion() calls it UNDER encoderMutex_ so config_.quality
-    // and currentProfile_ are read/written under the lock.
-    static int congestionDecision(double dropRate, Quality quality, int currentProfile);
-
-    // P0 #8 (Codex round-6): drives the REAL locked congestion state-update (reads
-    // config_.quality + writes currentProfile_ + destroys the encoder under
-    // encoderMutex_) with an injected drop rate, so the harness can exercise that
-    // production path concurrently with setQuality (deterministic, not network-flaky).
-    void applyCongestionForTest(double dropRate) { applyCongestionLocked(dropRate); }
-
     /**
      * Create sender with name and quality
      */
@@ -230,14 +217,14 @@ public:
     int64_t recentDropsAndReset();
     
     /**
-     * Get the best suggested quality from all clients
+     * Get the best suggested quality from the connected video receivers
      */
     Quality getBestSuggestedQuality() const;
 
     /**
      * Get the current VMX profile ID.
      * P0 #8 (Codex): currentProfile_ is written under encoderMutex_ (setQuality /
-     * onQualityChanged / checkCongestion), so read it under the same lock.
+     * onQualityChanged / send), so read it under the same lock.
      */
     int getCurrentProfile() const {
         std::lock_guard<std::mutex> lock(encoderMutex_);
@@ -259,7 +246,9 @@ public:
     void setOnDisconnect(ConnectionCallback cb) { onDisconnect_ = cb; }
     
     /**
-     * Update the quality configuration and reset encoder.
+     * Set the sender quality. Low/Medium/High pin the VMX profile; Default
+     * follows the highest suggestion of the connected video receivers and
+     * falls back to SQ when there is none (libomtnet OMTSend.Quality).
      */
     void setQuality(Quality quality);
 
@@ -300,6 +289,7 @@ private:
     int currentHeight_ = 0;
     int currentProfile_ = 0;  // VMX_PROFILE stored as int
     int currentColorSpace_ = 0;  // P0 #8: encoder cache key includes colorspace
+    int lastEncoderQuality_ = -1;  // VMX rate-control quality kept across encoder recreation
     mutable std::mutex encoderMutex_;  // P0 #8: mutable so const getters can lock it
     
     // Statistics
@@ -321,6 +311,7 @@ private:
         int total = 0;
         int videoSubscribers = 0;
         int audioSubscribers = 0;
+        Quality bestVideoSuggestion = Quality::Default;
     };
 
     void addChannel(std::unique_ptr<Channel> channel);
@@ -342,9 +333,8 @@ private:
     // Buffer size calculation
     static int calculateOptimalBuffer(int width, int height, int profile);
 
-    // Congestion Control
-    void checkCongestion();
-    void applyCongestionLocked(double dropRate);   // P0 #8 (Codex): the locked state-update, shared with applyCongestionForTest
+    // Quality / VMX profile selection (caller holds encoderMutex_)
+    void applyProfileLocked(int profile, const char* reason);
     
     // IChannelListener implementation
     void onDisconnected(Channel* channel) override;

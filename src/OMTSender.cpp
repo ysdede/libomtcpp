@@ -322,7 +322,12 @@ Sender::ChannelSubscriberCounts Sender::cleanupAndCountSubscribers() {
             } else {
                 if (c) {
                     counts.total++;
-                    if (c->isVideoSubscribed()) counts.videoSubscribers++;
+                    if (c->isVideoSubscribed()) {
+                        counts.videoSubscribers++;
+                        const Quality q = c->getSuggestedQuality();
+                        if (static_cast<int>(q) > static_cast<int>(counts.bestVideoSuggestion))
+                            counts.bestVideoSuggestion = q;
+                    }
                     if (c->isAudioSubscribed()) counts.audioSubscribers++;
                 }
                 ++it;
@@ -400,18 +405,25 @@ int Sender::selectProfile(Quality quality) const {
 
 void Sender::setQuality(Quality quality) {
     LOGI("Updating quality to %d", static_cast<int>(quality));
-    
+    // libomtnet parity: a manual quality pins the profile; switching back to
+    // Default hands the choice back to the receivers' suggestions. Gather the
+    // suggestion before taking encoderMutex_ (lock order: channelsMutex_ is
+    // never acquired while encoderMutex_ is held).
+    const Quality suggested = getBestSuggestedQuality();
     std::lock_guard<std::mutex> lock(encoderMutex_);
     config_.quality = quality;
-    
-    if (quality != Quality::Default) {
-        int newProfile = selectProfile(quality);
-        if (newProfile != currentProfile_) {
-            currentProfile_ = newProfile;
-            destroyEncoder();
-            LOGI("Profile changed to %d on manual request", newProfile);
-        }
-    }
+    applyProfileLocked(selectProfile(quality == Quality::Default ? suggested : quality),
+                       quality == Quality::Default ? "receiver suggestion" : "manual request");
+}
+
+// Caller MUST hold encoderMutex_. The encoder is recreated on the next send;
+// destroyEncoder() keeps its last rate-control quality so the new profile
+// starts from it (libomtnet OMTSend.CreateCodec does the same).
+void Sender::applyProfileLocked(int profile, const char* reason) {
+    if (profile == currentProfile_) return;
+    LOGI("Profile changed %d -> %d on %s", currentProfile_, profile, reason);
+    currentProfile_ = profile;
+    destroyEncoder();
 }
 
 int Sender::calculateOptimalBuffer(int width, int height, int profile) {
@@ -454,6 +466,7 @@ void Sender::createEncoder(int width, int height, int frameRate, int colorSpace)
 
 void Sender::destroyEncoder() {
     if (vmxInstance_) {
+        lastEncoderQuality_ = VMX_GetQuality(vmxInstance_);
         VMX_Destroy(vmxInstance_);
         vmxInstance_ = nullptr;
     }
@@ -594,6 +607,9 @@ bool Sender::ensureEncoderLocked(int width, int height, int colorSpace) {
         LOGE("VMX_Create failed for %dx%d cs=%d", width, height, colorSpace);
         return false;
     }
+    // Preserve the previous encoder's quality across a profile/size change so
+    // the stream does not briefly drop in quality (libomtnet CreateCodec).
+    if (lastEncoderQuality_ >= 0) VMX_SetQuality(vmxInstance_, lastEncoderQuality_);
     currentWidth_ = width;
     currentHeight_ = height;
     currentColorSpace_ = colorSpace;
@@ -676,12 +692,17 @@ int Sender::send(const MediaFrame& frame) {
     // P0 #8: encoder-select + encode + payload-copy as ONE transaction under a
     // single encoderMutex_ hold; the payload is owned locally so a concurrent
     // quality callback (destroyEncoder) or second producer cannot mix
-    // dimensions/headers/payload. Congestion/quality decisions run AFTER.
+    // dimensions/headers/payload.
     thread_local std::vector<uint8_t> payload;   // reused scratch; see sendAsync note
     int encodedLen = 0;
     int previewLength = 0;
     {
         std::lock_guard<std::mutex> lock(encoderMutex_);
+        // libomtnet OMTSend.Send: while quality is Default, follow the highest
+        // suggestion of the connected video receivers, back to Default (SQ)
+        // once none suggests anything — including after a receiver left.
+        if (config_.quality == Quality::Default)
+            applyProfileLocked(selectProfile(subscriberCounts.bestVideoSuggestion), "receiver suggestion");
         if (!ensureEncoderLocked(frame.width, frame.height, frame.colorSpace))
             return 0;
         encodedLen = encodeFrameLocked(frame, payload, previewLength);
@@ -696,7 +717,6 @@ int Sender::send(const MediaFrame& frame) {
         float avgBytes = static_cast<float>(totalEncodedBytes_.load()) / (count + 1);
         float mbps = (avgBytes * 8.0f * frame.frameRateN / frame.frameRateD) / 1000000.0f;
         LOGI("Frame %d: %d bytes (~%.1f Mbps)", count, encodedLen, mbps);
-        checkCongestion();
     }
     
     // Build headers
@@ -800,7 +820,9 @@ Quality Sender::getBestSuggestedQuality() const {
     
     std::lock_guard<std::mutex> lock(channelsMutex_);
     for (const auto& ch : channels_) {
-        if (ch->isConnected()) {
+        // libomtnet only counts video channels: suggestions arrive on the video
+        // socket, and an audio/metadata-only connection must not steer it.
+        if (ch->isConnected() && ch->isVideoSubscribed()) {
             Quality q = ch->getSuggestedQuality();
             if (static_cast<int>(q) > static_cast<int>(best)) {
                 best = q;
@@ -862,25 +884,15 @@ void Sender::onTallyChanged(Channel*) {
 
 void Sender::onQualityChanged(Channel* channel) {
     LOGI("Quality suggested: %d", static_cast<int>(channel->getSuggestedQuality()));
-    // P0 #8 (Codex): gather the aggregated suggestion FIRST — getBestSuggestedQuality
-    // locks channelsMutex_ internally, so we must NOT hold encoderMutex_ while
-    // acquiring it (lock-order discipline: never encoderMutex_ -> channelsMutex_).
+    // Apply right away so the profile getter reflects it; send() recomputes on
+    // every frame anyway, which also covers disconnects. A suggestion that
+    // falls back to Default is applied too (it used to be ignored, leaving the
+    // last suggested profile in place forever). Gather FIRST — getBestSuggested-
+    // Quality locks channelsMutex_, which must never nest inside encoderMutex_.
     Quality best = getBestSuggestedQuality();
-    if (best == Quality::Default) return;
-    // Then take the encoder lock and RECHECK auto-quality before applying.
-    // config_.quality is written by setQuality() under encoderMutex_, so reading
-    // it here (was: at the top of this function, outside the lock) is the fix for
-    // the data race Codex flagged.
     std::lock_guard<std::mutex> lock(encoderMutex_);
-    if (config_.quality != Quality::Default) return; // not auto anymore
-    int newProfile = selectProfile(best);
-    if (newProfile != currentProfile_) {
-        currentProfile_ = newProfile;
-        // Encoder will be recreated on next send
-        destroyEncoder();
-        LOGI("Profile changed to %d based on receiver suggestion",
-             static_cast<int>(newProfile));
-    }
+    if (config_.quality != Quality::Default) return; // manual quality pins the profile
+    applyProfileLocked(selectProfile(best), "receiver suggestion");
 }
 
 void Sender::setSenderInfo(const std::string& productName, const std::string& manufacturer) {
@@ -896,46 +908,6 @@ void Sender::setSenderInfo(const std::string& productName, const std::string& ma
     // Broadcast to existing channels using the local snapshot (do not re-read
     // config_ while holding the socket write).
     sendMetadata(xml);
-}
-
-// P0 #8 (Codex round-5/6): the FULL congestion decision — threshold + quality gate +
-// downgrade map — factored into a pure function so the native harness can DIRECTLY
-// observe congestion-adjustment execution (the flaky network-backpressure path cannot
-// reliably clear the 5% threshold in a unit run). checkCongestion() calls it UNDER
-// encoderMutex_ so config_.quality (written by setQuality under the same lock) and
-// currentProfile_ are read/written inside the critical section.
-int Sender::congestionDecision(double dropRate, Quality quality, int currentProfile) {
-    if (dropRate <= 0.05) return currentProfile;                                  // below threshold: no action
-    if (!(quality == Quality::Default || quality == Quality::High || quality == Quality::Medium))
-        return currentProfile;                                                     // manual Low pins the profile
-    if (currentProfile == VMX_PROFILE_OMT_HQ) return VMX_PROFILE_OMT_SQ;          // HQ -> SQ
-    if (currentProfile == VMX_PROFILE_OMT_SQ) return VMX_PROFILE_OMT_LQ;          // SQ -> LQ
-    return currentProfile;                                                        // already LQ / unknown
-}
-
-void Sender::applyCongestionLocked(double dropRate) {
-    // P0 #8 (Codex): acquire encoderMutex_ BEFORE reading config_.quality / writing
-    // currentProfile_ — both are shared with setQuality(). getStats() reads only channel
-    // counters (channelsMutex_), so computing dropRate in checkCongestion does not touch
-    // that state. The harness drives THIS real locked state-update directly (via
-    // applyCongestionForTest) concurrently with setQuality to prove the concurrency.
-    std::lock_guard<std::mutex> lock(encoderMutex_);
-    const int current = currentProfile_;
-    const int lower = congestionDecision(dropRate, config_.quality, current);
-    if (lower != current) {
-        LOGW("High drop rate %.2f%%: congestion downgraded profile %d -> %d", dropRate * 100.0, current, lower);
-        currentProfile_ = lower;
-        destroyEncoder();
-    }
-}
-
-void Sender::checkCongestion() {
-    SenderStats stats = getStats();
-    const auto sent = stats.totalFramesSent - stats.audioFramesSent;
-    const auto dropped = stats.totalFramesDropped - stats.audioFramesDropped;
-    if (sent < 30) return;
-    const double dropRate = static_cast<double>(dropped) / static_cast<double>(sent + dropped);
-    applyCongestionLocked(dropRate);
 }
 
 // ... existing code ...
