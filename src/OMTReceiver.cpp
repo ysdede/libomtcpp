@@ -281,7 +281,7 @@ struct Receiver::Impl {
                 if(body[length-1]==0)--length;
                 if(std::memchr(body,0,length))return false;
                 consumed=control(std::string(reinterpret_cast<const char*>(body),length));
-            } else if(h.metadataLength && body[h.dataLength-1]!=0)return false;
+            }
             const bool correctWorker=index==1?worker==1:worker==0 || !(types&3);
             if(!consumed && correctWorker && (types&h.frameType)) {
                 Packet packet;packet.header=h;packet.body.assign(body,body+h.dataLength);
@@ -359,7 +359,10 @@ bool Receiver::Impl::decode(Packet& p,int index,Output& out,int currentFlags) {
     const size_t extended=index==0?32:24;
     const size_t payload=p.body.size()-extended-metaLength;
     out.metadata.assign(p.body.end()-static_cast<ptrdiff_t>(metaLength),p.body.end());
-    f.FrameMetadata=metaLength?out.metadata.data():nullptr;f.FrameMetadataLength=static_cast<int>(metaLength);
+    // libomtnet passes frame metadata through unchecked, and its sender can omit the
+    // trailing NUL. Terminate it here so a malformed tail never costs the connection.
+    if(metaLength && out.metadata.back()!=0)out.metadata.push_back(0);
+    f.FrameMetadata=metaLength?out.metadata.data():nullptr;f.FrameMetadataLength=static_cast<int>(out.metadata.size());
     if(index==1) {
         AudioExtHeader header{};std::memcpy(&header,p.body.data(),24);
         if(!decodeAudio(header,p.body.data()+24,payload,out.pixels))return false;

@@ -82,11 +82,12 @@ static std::vector<uint8_t> packet(int type,int64_t time,const std::vector<uint8
     out.push_back(metadata&255);out.push_back(metadata>>8);u32(out,static_cast<uint32_t>(payload.size()));
     out.insert(out.end(),payload.begin(),payload.end());return out;
 }
-static std::vector<uint8_t> audio(int64_t time,bool invalid=false) {
+static std::vector<uint8_t> audio(int64_t time,bool invalid=false,bool terminated=true) {
     std::vector<uint8_t> payload;
     u32(payload,0x31415046);u32(payload,48000);u32(payload,2);u32(payload,2);
     u32(payload,invalid?4:1);u32(payload,0);u32(payload,0x3f800000);u32(payload,0xbf800000);
-    payload.insert(payload.end(),{'<','a','/','>',0});return packet(4,time,payload,5);
+    payload.insert(payload.end(),{'<','a','/','>'});if(terminated)payload.push_back(0);
+    return packet(4,time,payload,terminated?5:4);
 }
 static void xml(Peer& peer,const std::string& value,bool terminated=false) {
     std::vector<uint8_t> payload(value.begin(),value.end());if(terminated)payload.push_back(0);
@@ -113,6 +114,12 @@ static void wireTests() {
     const uint32_t expected[]{0x3f800000,0xbf800000,0,0};
     require(std::memcmp(frame->Data,expected,16)==0,"independent FPA1 golden samples");
     require(frame->FrameMetadataLength==5 && std::memcmp(frame->FrameMetadata,"<a/>",5)==0,"per-frame metadata");
+    // libomtnet does not validate frame metadata, so a missing trailing NUL must
+    // not drop the connection: the frame arrives with its metadata terminated.
+    peer.sendBytes(audio(125,false,false));
+    frame=omt_receive(r.get(),OMTFrameType_Audio,2000);
+    require(frame && frame->Timestamp==125 && frame->FrameMetadataLength==5 &&
+            std::memcmp(frame->FrameMetadata,"<a/>",5)==0,"unterminated per-frame metadata accepted and terminated");
     peer.sendBytes(audio(124,true));
     require(!omt_receive(r.get(),OMTFrameType_Audio,100),"invalid active mask rejected");
     for(int i=0;i<15;++i)peer.sendBytes(audio(200+i));
