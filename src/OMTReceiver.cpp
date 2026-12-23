@@ -171,6 +171,11 @@ struct Receiver::Impl {
             if(fl<0 || fcntl(fd,F_SETFL,fl|O_NONBLOCK)){close(fd);continue;}
             int one=1;setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
             setsockopt(fd,SOL_SOCKET,SO_KEEPALIVE,&one,sizeof(one));
+#ifdef TCP_KEEPIDLE
+            // libomtnet sets a 5 second keepalive idle on every channel, receivers included,
+            // so a sender that loses power is noticed quickly instead of after hours.
+            int keepIdle=5;setsockopt(fd,IPPROTO_TCP,TCP_KEEPIDLE,&keepIdle,sizeof(keepIdle));
+#endif
 #ifdef SO_NOSIGPIPE
             setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
 #endif
