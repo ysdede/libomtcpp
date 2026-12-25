@@ -50,8 +50,8 @@ their existence does not establish library parity.
 | Tally receive | Legacy Program== and well-formed tokens accepted; change events include transition to all-off | Zero-timeout returns state without consuming a change event |
 | Tally broadcast | Combined OR broadcast on change/disconnect and initial state for new clients; Windows/Linux and official interoperability tested | Long endurance with many clients |
 | Preview mode | VMX DC prefix sent per subscriber; original header geometry + Preview flag; full subscriber unchanged | Full/preview pixels and interlaced 1080 preview tested; no 8K live endurance claim |
-| Suggested quality | Highest connected suggestion applied on change, Default initially SQ | Recompute after last suggestion returns to Default, disconnect and manual-to-Default switch; current callback skips Default and disconnect only logs |
-| Congestion adaptation | C++ policy lowers profile after lifetime drop ratio >5%, including manual Medium/High | This is a local policy, not a protocol mandate; test one slow vs fast client and recovery. It does not imply adaptive network bitrate parity |
+| Suggested quality | Default follows the highest suggestion of connected video receivers, recomputed on every send and on change; SQ when none suggests anything; manual Low/Medium/High pins the profile | Matches `OMTSend.Quality`/`Send`/`CreateCodec`, including return to Default, disconnect, manual-to-Default and keeping the encoder quality across a profile change; covered by `test_sender_quality` |
+| Congestion adaptation | None: drops are counted and reported (`omt_send_get_frames_dropped`, `omt_send_get_recent_drops_and_reset`) but do not change the profile | libomtnet has no congestion adaptation; the former C++-only downgrade after a lifetime drop ratio >5% overrode manual quality and never recovered, so it was removed |
 | Sender information | C++ greeting/custom string helper implemented; struct C API stub; helper does not escape XML attributes | Quotes/ampersands, actual Version, updated and late-joining clients |
 | Connection metadata | Immediate broadcast only; not retained, clear is stub | Store/replay to future connections, clear deterministically |
 | Bidirectional user metadata | Receiver sends XML with timestamp; sender exposes a bounded inbox through omt_send_receive; official interoperability passed | General sender application-metadata send and retained connection replay remain separate gaps |
@@ -118,7 +118,7 @@ transport/protocol workarounds to generated vendor trees.
 - [x] Review/refactor speculative send (#9); real byte oracle and bounded waits.
 - [x] Tally broadcast on change/disconnect and initial state for late joiners.
 - [ ] Sender information struct API and XML escaping; retained connection metadata.
-- [ ] Quality reset/recompute for Default, disconnect and manual/auto transitions.
+- [x] Quality reset/recompute for Default, disconnect and manual/auto transitions.
 - [ ] Alpha/flag semantics and honest unsupported-capability errors.
 - [x] Correct FPA1 audio wire declaration and golden-byte test.
 - [x] VMX preview and compressed receive.
