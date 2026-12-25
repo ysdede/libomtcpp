@@ -82,11 +82,12 @@ static std::vector<uint8_t> packet(int type,int64_t time,const std::vector<uint8
     out.push_back(metadata&255);out.push_back(metadata>>8);u32(out,static_cast<uint32_t>(payload.size()));
     out.insert(out.end(),payload.begin(),payload.end());return out;
 }
-static std::vector<uint8_t> audio(int64_t time,bool invalid=false) {
+static std::vector<uint8_t> audio(int64_t time,bool invalid=false,bool terminated=true) {
     std::vector<uint8_t> payload;
     u32(payload,0x31415046);u32(payload,48000);u32(payload,2);u32(payload,2);
     u32(payload,invalid?4:1);u32(payload,0);u32(payload,0x3f800000);u32(payload,0xbf800000);
-    payload.insert(payload.end(),{'<','a','/','>',0});return packet(4,time,payload,5);
+    payload.insert(payload.end(),{'<','a','/','>'});if(terminated)payload.push_back(0);
+    return packet(4,time,payload,terminated?5:4);
 }
 static void xml(Peer& peer,const std::string& value,bool terminated=false) {
     std::vector<uint8_t> payload(value.begin(),value.end());if(terminated)payload.push_back(0);
@@ -113,6 +114,12 @@ static void wireTests() {
     const uint32_t expected[]{0x3f800000,0xbf800000,0,0};
     require(std::memcmp(frame->Data,expected,16)==0,"independent FPA1 golden samples");
     require(frame->FrameMetadataLength==5 && std::memcmp(frame->FrameMetadata,"<a/>",5)==0,"per-frame metadata");
+    // libomtnet does not validate frame metadata, so a missing trailing NUL must
+    // not drop the connection: the frame arrives with its metadata terminated.
+    peer.sendBytes(audio(125,false,false));
+    frame=omt_receive(r.get(),OMTFrameType_Audio,2000);
+    require(frame && frame->Timestamp==125 && frame->FrameMetadataLength==5 &&
+            std::memcmp(frame->FrameMetadata,"<a/>",5)==0,"unterminated per-frame metadata accepted and terminated");
     peer.sendBytes(audio(124,true));
     require(!omt_receive(r.get(),OMTFrameType_Audio,100),"invalid active mask rejected");
     for(int i=0;i<15;++i)peer.sendBytes(audio(200+i));
@@ -271,6 +278,46 @@ static void edgeMediaTests() {
         }
     }
 }
+// libvmx rounds the preview width (width/8) up to even. With width 200 that is 26,
+// not 24, and a narrower stride makes every VMX_DecodePreview* call fail.
+static void oddPreviewWidthTests() {
+    constexpr int w=200,h=112,outW=26,outH=14;
+    auto destroy=[](VMX_INSTANCE* p){VMX_Destroy(p);};
+    std::unique_ptr<VMX_INSTANCE,decltype(destroy)> codec(
+        VMX_Create({w,h},VMX_PROFILE_OMT_SQ,VMX_COLORSPACE_BT709),destroy);
+    require(codec!=nullptr,"odd preview codec created");
+    std::vector<BYTE> bgra(w*h*4);
+    for(size_t i=0;i<bgra.size();i+=4){bgra[i]=i%211;bgra[i+1]=i%97;bgra[i+2]=60;bgra[i+3]=255;}
+    require(VMX_EncodeBGRA(codec.get(),bgra.data(),w*4,0)==VMX_ERR_OK,"odd preview encode");
+    std::vector<uint8_t> compressed(w*h*4);
+    const int length=VMX_SaveTo(codec.get(),compressed.data(),static_cast<int>(compressed.size()));
+    const int prefix=VMX_GetEncodedPreviewLength(codec.get());
+    require(length>prefix && prefix>0,"odd preview prefix length");
+    for(int format=0;format<2;++format) {
+        Listener listener;auto r=receiver(listener.port,2,format?2:0,OMTReceiveFlags_Preview);
+        Peer peer(listener.acceptPeer());peer.initialized(false);
+        std::vector<uint8_t> bytes;
+        u32(bytes,0x31584d56);u32(bytes,w);u32(bytes,h);u32(bytes,60);u32(bytes,1);
+        u32(bytes,0);u32(bytes,2|8);u32(bytes,709);
+        bytes.insert(bytes.end(),compressed.begin(),compressed.begin()+prefix);
+        peer.sendBytes(packet(2,777,bytes));
+        auto* f=omt_receive(r.get(),OMTFrameType_Video,2000);
+        require(f && f->Width==outW && f->Height==outH,"odd width/8 preview decoded at libvmx geometry");
+        const int stride=outW*(format?4:2);
+        require(f->Stride==stride && f->DataLength==stride*outH,"odd preview stride");
+        std::vector<uint8_t> expected(stride*outH);
+        require(VMX_LoadFrom(codec.get(),compressed.data(),prefix)==VMX_ERR_OK,"odd preview reference load");
+        const auto result=format?VMX_DecodePreviewBGRX(codec.get(),expected.data(),stride):
+                                 VMX_DecodePreviewUYVY(codec.get(),expected.data(),stride);
+        // Only the w/8 real columns are defined: the padded last column holds whatever the
+        // decoder planes held before, which differs between this encoder and a fresh decoder.
+        const size_t real=static_cast<size_t>(w>>3)*(format?4:2);
+        bool same=result==VMX_ERR_OK;
+        for(int y=0;same && y<outH;++y)
+            same=std::memcmp(static_cast<uint8_t*>(f->Data)+y*stride,expected.data()+y*stride,real)==0;
+        require(same,"odd preview pixel oracle");
+    }
+}
 static void largeFrameOverwriteTests() {
     constexpr int w=3840,h=2160;
     auto destroy=[](VMX_INSTANCE* p){VMX_Destroy(p);};
@@ -294,6 +341,6 @@ static void largeFrameOverwriteTests() {
     }
 }
 int main() try {
-    wireTests();mediaTests();edgeMediaTests();largeFrameOverwriteTests();
+    wireTests();mediaTests();edgeMediaTests();oddPreviewWidthTests();largeFrameOverwriteTests();
     std::printf("PASS receiver: %d checks\n",checks);return 0;
 } catch(const std::exception& e){std::fprintf(stderr,"FAIL receiver: %s (%d checks)\n",e.what(),checks);return 1;}

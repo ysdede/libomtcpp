@@ -171,6 +171,11 @@ struct Receiver::Impl {
             if(fl<0 || fcntl(fd,F_SETFL,fl|O_NONBLOCK)){close(fd);continue;}
             int one=1;setsockopt(fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
             setsockopt(fd,SOL_SOCKET,SO_KEEPALIVE,&one,sizeof(one));
+#ifdef TCP_KEEPIDLE
+            // libomtnet sets a 5 second keepalive idle on every channel, receivers included,
+            // so a sender that loses power is noticed quickly instead of after hours.
+            int keepIdle=5;setsockopt(fd,IPPROTO_TCP,TCP_KEEPIDLE,&keepIdle,sizeof(keepIdle));
+#endif
 #ifdef SO_NOSIGPIPE
             setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one));
 #endif
@@ -281,7 +286,7 @@ struct Receiver::Impl {
                 if(body[length-1]==0)--length;
                 if(std::memchr(body,0,length))return false;
                 consumed=control(std::string(reinterpret_cast<const char*>(body),length));
-            } else if(h.metadataLength && body[h.dataLength-1]!=0)return false;
+            }
             const bool correctWorker=index==1?worker==1:worker==0 || !(types&3);
             if(!consumed && correctWorker && (types&h.frameType)) {
                 Packet packet;packet.header=h;packet.body.assign(body,body+h.dataLength);
@@ -359,7 +364,10 @@ bool Receiver::Impl::decode(Packet& p,int index,Output& out,int currentFlags) {
     const size_t extended=index==0?32:24;
     const size_t payload=p.body.size()-extended-metaLength;
     out.metadata.assign(p.body.end()-static_cast<ptrdiff_t>(metaLength),p.body.end());
-    f.FrameMetadata=metaLength?out.metadata.data():nullptr;f.FrameMetadataLength=static_cast<int>(metaLength);
+    // libomtnet passes frame metadata through unchecked, and its sender can omit the
+    // trailing NUL. Terminate it here so a malformed tail never costs the connection.
+    if(metaLength && out.metadata.back()!=0)out.metadata.push_back(0);
+    f.FrameMetadata=metaLength?out.metadata.data():nullptr;f.FrameMetadataLength=static_cast<int>(out.metadata.size());
     if(index==1) {
         AudioExtHeader header{};std::memcpy(&header,p.body.data(),24);
         if(!decodeAudio(header,p.body.data()+24,payload,out.pixels))return false;
@@ -391,7 +399,9 @@ bool Receiver::Impl::decode(Packet& p,int index,Output& out,int currentFlags) {
             decoderW=header.width;decoderH=header.height;decoderColor=header.colorSpace;
         }
         if(VMX_LoadFrom(decoder,bits,static_cast<int>(payload))!=VMX_ERR_OK)return false;
-        if(preview){f.Width=(header.width/8)&~1;f.Height=header.height/8;if(interlaced)f.Height&=~1;}
+        // Match libvmx's preview geometry: width/8 rounded UP to even, height/8 made even
+        // when interlaced. A smaller stride makes every VMX_DecodePreview* call fail.
+        if(preview){f.Width=((header.width>>3)+1)&~1;f.Height=header.height>>3;if(interlaced)f.Height&=~1;}
         if(f.Width<=0 || f.Height<=0)return false;
         const bool bgra=format==OMTPreferredVideoFormat_BGRA || (format==OMTPreferredVideoFormat_UYVYorBGRA && alpha);
         const bool p216=!preview && (format==OMTPreferredVideoFormat_P216 ||
